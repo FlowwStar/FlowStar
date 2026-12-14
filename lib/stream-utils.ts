@@ -223,12 +223,6 @@ export function formatRate(
   }
 
   const rates = {
-    perSecond,
-    perMinute: perSecond * 60,
-    perHour: perSecond * 3600,
-    perDay: perSecond * SECONDS_PER_DAY,
-    perMonth: perSecond * SECONDS_PER_MONTH,
-    perYear: perSecond * SECONDS_PER_YEAR,
     perSecond: rateFor(1n),
     perMinute: rateFor(60n),
     perHour: rateFor(3600n),

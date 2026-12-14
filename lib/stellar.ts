@@ -175,7 +175,6 @@ export const KNOWN_TOKENS = [...NETWORKS.testnet.knownTokens, ...NETWORKS.mainne
 export const NETWORK: NetworkName =
   (process.env.NEXT_PUBLIC_STELLAR_NETWORK as NetworkName | undefined) ?? 'testnet'
 
-const CUSTOM_TOKENS_KEY = 'flowstar:custom-tokens'
 const FAVORITE_TOKENS_KEY = 'flowstar:favorite-tokens'
 
 // ─── Verified Token List ──────────────────────────────────────────────────────
