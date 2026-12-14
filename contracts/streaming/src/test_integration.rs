@@ -36,8 +36,10 @@ impl IntEnv {
         let recipient = Address::generate(&env);
         let admin = Address::generate(&env);
 
-        let contract_id = env.register(StreamingContract, ());
-        StreamingContractClient::new(&env, &contract_id).initialize(&admin);
+        let contract_id = env.register_contract(None, StreamingContract);
+        StreamingContractClient::new(&env, &contract_id)
+            .initialize(&admin)
+            .unwrap();
 
         IntEnv {
             env,
@@ -86,19 +88,19 @@ fn test_full_stream_lifecycle() {
         cliff_amount: 0,
     };
 
-    let id = t.client().create_stream(&t.sender, &params);
+    let id = t.client().create_stream(&t.sender, &params).unwrap();
 
     // Halfway through — withdraw half.
     t.set_time(now + 500);
-    let mid = t.client().get_withdrawable(&id);
+    let mid = t.client().get_withdrawable(&id).unwrap();
     assert!(mid > 0);
-    t.client().withdraw(&id, &mid);
+    t.client().withdraw(&id, &mid).unwrap();
 
     // After end — withdraw remainder.
     t.set_time(now + 1001);
-    let rest = t.client().get_withdrawable(&id);
+    let rest = t.client().get_withdrawable(&id).unwrap();
     assert!(rest > 0);
-    t.client().withdraw(&id, &rest);
+    t.client().withdraw(&id, &rest).unwrap();
 
     assert_eq!(t.token().balance(&t.contract_id), 0);
     assert_eq!(t.token().balance(&t.recipient), total);
@@ -131,14 +133,14 @@ fn test_top_up_then_drain() {
         cliff_amount: 0,
     };
 
-    let id = t.client().create_stream(&t.sender, &params);
+    let id = t.client().create_stream(&t.sender, &params).unwrap();
 
     t.set_time(now + 100);
-    t.client().top_up(&id, &extra);
+    t.client().top_up(&id, &extra).unwrap();
 
     t.set_time(now + 1001);
-    let all = t.client().get_withdrawable(&id);
-    t.client().withdraw(&id, &all);
+    let all = t.client().get_withdrawable(&id).unwrap();
+    t.client().withdraw(&id, &all).unwrap();
 
     assert_eq!(t.token().balance(&t.contract_id), 0);
 }
