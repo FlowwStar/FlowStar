@@ -28,13 +28,13 @@ Inspired by [Streamflow](https://streamflow.finance) on Solana.
 
 ## Stack
 
-| Layer | Tech |
-|---|---|
-| Frontend | Next.js 16, React 19, Tailwind CSS 4, shadcn/ui |
-| Smart Contract | Rust, Soroban SDK v26 |
-| Blockchain | Stellar (Soroban) |
-| Wallet | Freighter via `@stellar/freighter-api` |
-| RPC | Stellar Soroban Testnet RPC |
+| Layer          | Tech                                                              |
+| -------------- | ----------------------------------------------------------------- |
+| Frontend       | Next.js 16, React 19, Tailwind CSS 4, shadcn/ui                   |
+| Smart Contract | Rust, Soroban SDK v26                                             |
+| Blockchain     | Stellar (Soroban)                                                 |
+| Wallet         | Freighter, xBull, LOBSTR (with WalletConnect v2 fallback), Albedo |
+| RPC            | Stellar Soroban Testnet RPC                                       |
 
 ---
 
@@ -71,17 +71,56 @@ Inspired by [Streamflow](https://streamflow.finance) on Solana.
 
 ## Contract
 
-The Soroban contract is at `contracts/streaming/`. It handles:
+The Soroban contract is at `contracts/streaming/`. Full API reference: see [`docs/api-reference.md`](./docs/api-reference.md).
 
-| Function | Description |
-|---|---|
-| `create_stream` | Fund a new stream (requires prior `approve` on token) |
-| `withdraw` | Recipient withdraws unlocked tokens |
-| `cancel` | Sender cancels — recipient gets unlocked portion, sender gets remainder |
-| `get_stream` | Read stream by ID |
-| `get_withdrawable` | Current withdrawable amount |
-| `get_sent_streams` | All stream IDs sent by an address |
-| `get_received_streams` | All stream IDs received by an address |
+### Core Functions
+
+| Function               | Description                                                             |
+| ---------------------- | ----------------------------------------------------------------------- |
+| `create_stream`        | Fund a new stream (requires prior `approve` on token)                   |
+| `create_streams_batch` | Create multiple streams in one atomic transaction (up to 20 per batch)  |
+| `withdraw`             | Recipient (or delegate) withdraws unlocked tokens                       |
+| `cancel`               | Sender cancels — recipient gets unlocked portion, sender gets remainder |
+| `partial_cancel`       | Sender reduces a stream's locked balance, releasing funds back          |
+| `transfer_stream`      | Recipient transfers stream rights to another address                    |
+| `top_up`               | Sender adds additional funds to an active stream                        |
+
+### Query Functions
+
+| Function                        | Description                                                         |
+| ------------------------------- | ------------------------------------------------------------------- |
+| `get_stream`                    | Read full stream details by ID                                      |
+| `get_withdrawable`              | Current withdrawable amount for a stream                            |
+| `get_sent_streams`              | Paginated stream IDs sent by an address                             |
+| `get_received_streams`          | Paginated stream IDs received by an address                         |
+| `get_sent_stream_count`         | Total count of streams sent by an address                           |
+| `get_received_stream_count`     | Total count of streams received by an address                       |
+| `get_archived_sent_streams`     | Paginated archived (cancelled/completed) streams sent by an address |
+| `get_archived_received_streams` | Paginated archived streams received by an address                   |
+| `get_stream_metadata`           | Read optional metadata (name, category, memo) for a stream          |
+
+### Metadata & Delegation
+
+| Function                 | Description                                                           |
+| ------------------------ | --------------------------------------------------------------------- |
+| `update_stream_metadata` | Set optional metadata (name, category, memo) for a stream             |
+| `set_delegate`           | Designate a delegate who can withdraw on the recipient's behalf       |
+| `remove_delegate`        | Revoke delegation for a stream                                        |
+| `get_delegate`           | Read the delegate address for a stream, if set                        |
+| `cleanup_stream`         | Either party removes a fully-drained or cancelled stream from storage |
+| `bump_stream`            | Extend the TTL of a stream's ledger data (anyone can call)            |
+
+### Admin Functions
+
+| Function     | Description                                          |
+| ------------ | ---------------------------------------------------- |
+| `initialize` | One-time contract initialization, sets admin address |
+| `pause`      | Prevent new stream creation (admin only)             |
+| `unpause`    | Resume normal operations (admin only)                |
+| `upgrade`    | Deploy a new contract wasm (admin only)              |
+| `migrate`    | Post-upgrade data migration hook (admin only)        |
+| `version`    | Get contract version number                          |
+| `name`       | Get contract name                                    |
 
 ### Vesting math
 
@@ -106,13 +145,14 @@ cargo test
 
 ### Prerequisites
 
-- Node.js 18+
+- Node.js ≥ 22.22.1 — use [nvm](https://github.com/nvm-sh/nvm) and run `nvm use` in the repo root (the `.nvmrc` will pick the right version automatically)
+- Node.js 22.22+ (matches CI)
 - [Freighter](https://www.freighter.app/) browser extension (set to Testnet)
 
 ### Install & run
 
 ```bash
-npm install
+npm ci
 npm run dev
 ```
 
@@ -122,10 +162,14 @@ Open [http://localhost:3000](http://localhost:3000).
 
 ```bash
 # .env.local
-NEXT_PUBLIC_STREAM_CONTRACT_ID=CBNDCZTRFNTDAPQLPK2ESOKO4XFMSC4PX37QE75BBYFOYIEWIPMHAKFV
+NEXT_PUBLIC_STREAM_CONTRACT_ID_TESTNET=CBNDCZTRFNTDAPQLPK2ESOKO4XFMSC4PX37QE75BBYFOYIEWIPMHAKFV
+# NEXT_PUBLIC_STREAM_CONTRACT_ID_MAINNET=<your mainnet contract id>
 ```
 
-The contract is already deployed to testnet. For mainnet, deploy your own and update this value.
+The contract is already deployed to testnet — use the value above as-is. The app reads
+`NEXT_PUBLIC_STREAM_CONTRACT_ID_TESTNET` (or `_MAINNET`) depending on
+`NEXT_PUBLIC_STELLAR_NETWORK`. If the variable is absent the app runs in **mock mode**
+automatically (no wallet or testnet funds required); see [Architecture notes](#architecture-notes).
 
 ### Deploy the contract yourself
 
@@ -167,18 +211,13 @@ You'll sign two transactions: one `approve` on the token contract, then `create_
 
 ## Architecture notes
 
-- `lib/contract.ts` is the single integration boundary — swap mock ↔ real by changing `USE_MOCK`
+- `lib/contract.ts` is the single integration boundary — mock mode is automatic: `isMockMode = !config.streamContractId`. Set `NEXT_PUBLIC_STREAM_CONTRACT_ID_TESTNET` (or `_MAINNET`) to connect to the real contract; omit it to run on mock data with no wallet needed
 - Stream unlock math runs client-side in `lib/stream-utils.ts` for live UI counters without polling
 - The contract uses `Persistent` storage with TTL extensions on every write (~30 days per stream)
 - All token amounts use `bigint` (i128/u64) to match Soroban types exactly — no precision loss
 
 ---
 
-## Security
-
-Please report suspected vulnerabilities privately. See [SECURITY.md](./SECURITY.md)
-for the supported scope, reporting process, response timeline, and safe harbor
-policy.
 ## Architecture Decision Records
 
 Key design choices are documented in [`docs/adr/`](./docs/adr/README.md). Start there if you're wondering "why was it done this way?" before changing something fundamental.
@@ -187,7 +226,10 @@ Key design choices are documented in [`docs/adr/`](./docs/adr/README.md). Start 
 
 ## Security
 
-Found a vulnerability? Please read our [Security Policy](./SECURITY.md) before disclosing. We prefer private disclosure via [GitHub Security Advisories](https://github.com/FlowwStar/FlowStar/security/advisories/new).
+Found a suspected vulnerability? Please report it privately rather than opening a
+public issue. See [SECURITY.md](./SECURITY.md) for the supported scope, reporting
+process, response timeline, and safe harbor policy. We prefer private disclosure
+via [GitHub Security Advisories](https://github.com/FlowwStar/FlowStar/security/advisories/new).
 
 ---
 

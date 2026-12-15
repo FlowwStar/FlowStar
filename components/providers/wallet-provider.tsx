@@ -6,6 +6,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -14,12 +15,43 @@ import { type NetworkName, getNetworkConfig } from "@/lib/stellar";
 import { setSentryUser } from "@/lib/sentry";
 import { useNetwork } from "./network-provider";
 
+// ─── Wallet SDK Interfaces ───────────────────────────────────────────────────
+
+export interface FreighterApi {
+  isConnected(): Promise<{ isConnected: boolean }>;
+  getAddress(): Promise<{ address: string; error?: string }>;
+  requestAccess(): Promise<void>;
+  signTransaction(xdr: string, opts: { networkPassphrase: string }): Promise<{ signedTxXdr: string; error?: string }>;
+  getNetwork(): Promise<{ network?: string; error?: string }>;
+}
+
+export interface XBullApi {
+  connect(): Promise<{ publicKey: string }>;
+  signXDR(xdr: string, opts: { networkPassphrase: string }): Promise<{ signedXDR: string }>;
+}
+
+export interface LobstrApi {
+  getPublicKey(): Promise<{ publicKey: string }>;
+  signTransaction(xdr: string, opts: { networkPassphrase: string }): Promise<{ signedXdr: string }>;
+}
+
+// ─── Window wallet SDK type augmentation ─────────────────────────────────────
+
+declare global {
+  interface Window {
+    freighter?: FreighterApi;
+    xBullSDK?: XBullApi;
+    lobstrSDK?: LobstrApi;
+  }
+}
+
 // ─── Wallet options ───────────────────────────────────────────────────────────
 
 export interface WalletOption {
   id: string;
   name: string;
   detail: string;
+  installUrl?: string;
 }
 
 export const WALLET_OPTIONS: WalletOption[] = [
@@ -27,8 +59,14 @@ export const WALLET_OPTIONS: WalletOption[] = [
     id: "freighter",
     name: "Freighter",
     detail: "Browser extension · stellar.org",
+    installUrl: "https://www.freighter.app",
   },
-  { id: "xbull", name: "xBull", detail: "Extension & web" },
+  {
+    id: "xbull",
+    name: "xBull",
+    detail: "Extension & web",
+    installUrl: "https://xbull.app",
+  },
   { id: "lobstr", name: "LOBSTR", detail: "Mobile & extension" },
   { id: "albedo", name: "Albedo", detail: "Web signer" },
 ];
@@ -45,7 +83,7 @@ export interface WalletAdapter {
 
 const freighterAdapter: WalletAdapter = {
   isAvailable: () =>
-    typeof window !== "undefined" && !!(window as any).freighter,
+    typeof window !== "undefined" && !!window.freighter,
 
   async connect() {
     const { isConnected, getAddress, requestAccess } =
@@ -73,10 +111,10 @@ const freighterAdapter: WalletAdapter = {
 
 const xbullAdapter: WalletAdapter = {
   isAvailable: () =>
-    typeof window !== "undefined" && !!(window as any).xBullSDK,
+    typeof window !== "undefined" && !!window.xBullSDK,
 
   async connect() {
-    const sdk = (window as any).xBullSDK;
+    const sdk = window.xBullSDK;
     if (!sdk)
       throw new Error(
         "xBull is not installed. Install the xBull extension and refresh.",
@@ -88,7 +126,7 @@ const xbullAdapter: WalletAdapter = {
   },
 
   async signTransaction(xdr, networkPassphrase) {
-    const sdk = (window as any).xBullSDK;
+    const sdk = window.xBullSDK;
     if (!sdk) throw new Error("xBull is not installed.");
     const result = await sdk.signXDR(xdr, { networkPassphrase });
     if (!result?.signedXDR) throw new Error("xBull signing failed.");
@@ -100,8 +138,17 @@ const xbullAdapter: WalletAdapter = {
 // Prefers the LOBSTR browser extension (window.lobstrSDK); falls back to
 // WalletConnect v2 so mobile users can connect via the LOBSTR app.
 
-let _lobstrWcClient: any = null;
-let _lobstrWcSession: any = null;
+export interface WalletConnectClient {
+  request(args: { topic: string; chainId: string; request: { method: string; params: { xdr: string } } }): Promise<{ signedXDR: string }>;
+}
+
+export interface WalletConnectSession {
+  topic: string;
+  namespaces: Record<string, { accounts: string[] }>;
+}
+
+let _lobstrWcClient: WalletConnectClient | null = null;
+let _lobstrWcSession: WalletConnectSession | null = null;
 
 async function connectLobstrViaWalletConnect(): Promise<string> {
   const projectId = process.env.NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID;
@@ -146,8 +193,8 @@ async function connectLobstrViaWalletConnect(): Promise<string> {
 
       const session = await approval();
       modal.closeModal();
-      _lobstrWcClient = client;
-      _lobstrWcSession = session;
+      _lobstrWcClient = client as unknown as WalletConnectClient;
+      _lobstrWcSession = session as unknown as WalletConnectSession;
 
       const account = session.namespaces.stellar?.accounts[0];
       const address = account?.split(":")[2];
@@ -193,8 +240,8 @@ export const lobstrAdapter: WalletAdapter = {
   isAvailable: () => true, // WalletConnect available even without extension
 
   async connect() {
-    if (typeof window !== "undefined" && (window as any).lobstrSDK) {
-      const sdk = (window as any).lobstrSDK;
+    if (typeof window !== "undefined" && window.lobstrSDK) {
+      const sdk = window.lobstrSDK;
       const { publicKey } = await sdk.getPublicKey();
       if (!publicKey) throw new Error("LOBSTR did not return a public key.");
       return publicKey;
@@ -203,8 +250,8 @@ export const lobstrAdapter: WalletAdapter = {
   },
 
   async signTransaction(xdr, networkPassphrase) {
-    if (typeof window !== "undefined" && (window as any).lobstrSDK) {
-      const sdk = (window as any).lobstrSDK;
+    if (typeof window !== "undefined" && window.lobstrSDK) {
+      const sdk = window.lobstrSDK;
       const { signedXdr } = await sdk.signTransaction(xdr, {
         networkPassphrase,
       });
@@ -248,7 +295,7 @@ const albedoAdapter: WalletAdapter = {
 
 // ─── Adapter registry ─────────────────────────────────────────────────────────
 
-const ADAPTERS: Record<string, WalletAdapter> = {
+export const ADAPTERS: Record<string, WalletAdapter> = {
   freighter: freighterAdapter,
   xbull: xbullAdapter,
   lobstr: lobstrAdapter,
@@ -310,8 +357,10 @@ export function WalletProvider({ children }: { children: ReactNode }) {
   const [walletNetwork, setWalletNetwork] = useState<string | null>(null);
   const { network } = useNetwork();
 
-  // Auto-reconnect on mount using persisted walletId
-  useEffect(() => {
+  // Auto-reconnect on mount using persisted walletId.
+  // The reconnect logic is stored in a ref so the effect can run exactly once
+  // on mount without needing to list unstable dependencies.
+  const reconnectRef = useRef(() => {
     const saved = localStorage.getItem("walletId");
     if (!saved) {
       setReconnecting(false);
@@ -327,7 +376,10 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         localStorage.removeItem("walletId");
       })
       .finally(() => setReconnecting(false));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  });
+
+  useEffect(() => {
+    reconnectRef.current();
   }, []);
 
   // Poll Freighter's active network while connected

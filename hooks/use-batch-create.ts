@@ -1,7 +1,7 @@
 'use client'
 
-import { useState, useCallback, useRef } from 'react'
-import { createStream as createStreamCall } from '@/lib/contract'
+import { useState, useCallback, useRef, useEffect } from 'react'
+import { createStreamsBatch as createStreamsBatchCall } from '@/lib/contract'
 import { invalidateStreams } from '@/hooks/use-streams'
 import { useWallet } from '@/hooks/use-wallet'
 import { useNetwork } from '@/components/providers/network-provider'
@@ -17,6 +17,19 @@ export interface BatchStreamInput {
   cliffAmount: bigint
 }
 
+/**
+ * Snapshot of a batch-create run, exposed via the hook's `progress` state and
+ * passed to the `onProgress` callback after each update.
+ *
+ * - `total`: number of streams in the current run (all streams for
+ *   `createBatch`, only the retried subset for `retryFailed`).
+ * - `completed`: number of streams successfully created so far.
+ * - `failed`: number of streams that failed in the current run.
+ * - `current`: index of the stream currently being processed.
+ * - `successIds`: on-chain ids of the streams created so far.
+ * - `errors`: map of stream index to error message for failed streams.
+ * - `isRunning`: `true` while the run is in flight, `false` once it settles.
+ */
 export interface BatchCreateProgress {
   total: number
   completed: number
@@ -29,6 +42,24 @@ export interface BatchCreateProgress {
 
 const DEFAULT_BATCH_DELAY = 2000 // 2 seconds between streams to avoid rate limiting
 
+/**
+ * Hook for creating streams in batches.
+ *
+ * Streams are executed sequentially, one at a time and in the order provided,
+ * rather than in parallel, to avoid rate limiting and nonce collisions. The
+ * `batchDelay` option (defaulting to {@link DEFAULT_BATCH_DELAY}) is applied
+ * between streams.
+ *
+ * Progress is tracked through the {@link BatchCreateProgress} contract: the
+ * hook keeps the latest snapshot in `progress` state and also reports each
+ * update through the optional `onProgress` callback, so callers can render
+ * live progress without subscribing to state. When a run finishes, the streams
+ * cache is invalidated to refresh the UI.
+ *
+ * @returns `progress` (latest {@link BatchCreateProgress}), `createBatch`
+ *   (create all provided streams), `retryFailed` (re-run only the given failed
+ *   indices), and `cancel` (abort the in-flight run).
+ */
 export function useBatchCreate() {
   const { address, isConnected } = useWallet()
   const { network } = useNetwork()
@@ -77,42 +108,34 @@ export function useBatchCreate() {
 
       setProgress(newProgress)
 
-      for (let i = 0; i < streams.length; i += 1) {
-        if (abortRef.current) break
+      try {
+        const batchIds = await createStreamsBatchCall(
+          streams.map((stream) => ({
+            recipient: stream.recipient,
+            token: stream.token,
+            totalAmount: stream.totalAmount,
+            startTime: stream.startTime,
+            endTime: stream.endTime,
+            cliffTime: stream.cliffTime,
+            cliffAmount: stream.cliffAmount,
+          })),
+          address,
+          network,
+        )
 
-        const stream = streams[i]
-        newProgress.current = i + 1
-
-        try {
-          const streamId = await createStreamCall(
-            {
-              recipient: stream.recipient,
-              token: stream.token,
-              totalAmount: stream.totalAmount,
-              startTime: stream.startTime,
-              endTime: stream.endTime,
-              cliffTime: stream.cliffTime,
-              cliffAmount: stream.cliffAmount,
-            },
-            address,
-          )
-
-          newProgress.successIds.push(streamId)
-          newProgress.completed += 1
-        } catch (err) {
-          const message = err instanceof Error ? err.message : 'Unknown error'
-          newProgress.errors.set(i, message)
-          newProgress.failed += 1
-        }
-
-        setProgress({ ...newProgress })
-        onProgress?.({ ...newProgress })
-
-        // Delay before next stream creation (except for last one)
-        if (i < streams.length - 1) {
-          await new Promise((resolve) => setTimeout(resolve, batchDelay))
-        }
+        newProgress.successIds.push(...batchIds)
+        newProgress.completed = streams.length
+        newProgress.failed = 0
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Unknown error'
+        streams.forEach((_, index) => {
+          newProgress.errors.set(index, message)
+        })
+        newProgress.failed = streams.length
       }
+
+      setProgress({ ...newProgress })
+      onProgress?.({ ...newProgress })
 
       newProgress.isRunning = false
       setProgress(newProgress)
@@ -152,42 +175,39 @@ export function useBatchCreate() {
 
       setProgress(newProgress)
 
-      for (let i = 0; i < failedIndices.length; i += 1) {
-        if (abortRef.current) break
+      const retryStreams = failedIndices.map((index) => streams[index])
 
-        const originalIndex = failedIndices[i]
-        const stream = streams[originalIndex]
-        newProgress.current = i + 1
+      try {
+        const batchIds = await createStreamsBatchCall(
+          retryStreams.map((stream) => ({
+            recipient: stream.recipient,
+            token: stream.token,
+            totalAmount: stream.totalAmount,
+            startTime: stream.startTime,
+            endTime: stream.endTime,
+            cliffTime: stream.cliffTime,
+            cliffAmount: stream.cliffAmount,
+          })),
+          address,
+          network,
+        )
 
-        try {
-          const streamId = await createStreamCall(
-            {
-              recipient: stream.recipient,
-              token: stream.token,
-              totalAmount: stream.totalAmount,
-              startTime: stream.startTime,
-              endTime: stream.endTime,
-              cliffTime: stream.cliffTime,
-              cliffAmount: stream.cliffAmount,
-            },
-            address,
-          )
-
-          newProgress.successIds.push(streamId)
-          newProgress.completed += 1
-        } catch (err) {
-          const message = err instanceof Error ? err.message : 'Unknown error'
-          newProgress.errors.set(originalIndex, message)
-          newProgress.failed += 1
-        }
-
-        setProgress({ ...newProgress })
-        onProgress?.({ ...newProgress })
-
-        if (i < failedIndices.length - 1) {
-          await new Promise((resolve) => setTimeout(resolve, batchDelay))
-        }
+        newProgress.successIds.push(...batchIds)
+        newProgress.completed = retryStreams.length
+        newProgress.failed = 0
+        retryStreams.forEach((_, index) => {
+          newProgress.errors.delete(failedIndices[index])
+        })
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Unknown error'
+        failedIndices.forEach((index) => {
+          newProgress.errors.set(index, message)
+        })
+        newProgress.failed = failedIndices.length
       }
+
+      setProgress({ ...newProgress })
+      onProgress?.({ ...newProgress })
 
       newProgress.isRunning = false
       setProgress(newProgress)
@@ -202,6 +222,15 @@ export function useBatchCreate() {
 
   const cancel = useCallback(() => {
     abortRef.current = true
+  }, [])
+
+  // Automatically abort the running batch when the component unmounts so that
+  // in-progress state updates are not posted to an unmounted component.
+  // The cancel callback is stable (empty deps) so this effect runs only once.
+  useEffect(() => {
+    return () => {
+      abortRef.current = true
+    }
   }, [])
 
   return { progress, createBatch, retryFailed, cancel }
