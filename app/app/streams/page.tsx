@@ -1,4 +1,9 @@
 'use client'
+
+import { Suspense, useCallback, useState } from 'react'
+import { useRouter, useSearchParams } from 'next/navigation'
+import { Search, Download, ArrowDownToLine, XCircle, CheckSquare, Square, MinusSquare } from 'lucide-react'
+import { toast } from 'sonner'
 import { Suspense, useCallback, useState } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import {
@@ -13,6 +18,7 @@ import {
   Eye,
   LayoutList,
   GanttChartSquare,
+  Rows3,
   Archive,
 } from 'lucide-react'
 import { RequireWallet } from '@/components/layout/require-wallet'
@@ -22,9 +28,20 @@ import { VirtualStreamList } from '@/components/streams/virtual-stream-list'
 import { StreamGanttView } from '@/components/streams/stream-gantt-view'
 import { EmptyStreams } from '@/components/streams/empty-state'
 import { Input } from '@/components/ui/input'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { useStreams } from '@/hooks/use-streams'
 import { useArchivedStreams } from '@/hooks/use-archived-streams'
 import { useNow } from '@/hooks/use-now'
+import { useContract } from '@/hooks/use-contract'
+import { useWallet } from '@/hooks/use-wallet'
+import { useBulkSelect } from '@/hooks/useBulkSelect'
+import { useBulkActions } from '@/hooks/useBulkActions'
 import { useWallet } from '@/hooks/use-wallet'
 import { useContract } from '@/hooks/use-contract'
 import { useBulkSelect } from '@/hooks/use-bulk-select'
@@ -33,16 +50,10 @@ import { useHiddenStreams } from '@/hooks/use-hidden-streams'
 import { useStreamsViewPreference } from '@/hooks/use-streams-view-preference'
 import { getStreamStatus, getWithdrawableAmount } from '@/lib/stream-utils'
 import type { StreamStatus } from '@/types/stream'
+import { streamsCopy, type SortOption } from '@/lib/copy/streams'
 
-const STATUS_FILTERS: { label: string; value: StreamStatus | 'all' }[] = [
-  { label: 'All', value: 'all' },
-  { label: 'Streaming', value: 'streaming' },
-  { label: 'Scheduled', value: 'scheduled' },
-  { label: 'Completed', value: 'completed' },
-  { label: 'Cancelled', value: 'cancelled' },
-]
-
-const TOKEN_OPTIONS = ['all', 'XLM', 'USDC', 'EURC'] as const
+const SORT_OPTIONS = streamsCopy.filters.sortOptions
+const STATUS_FILTERS = streamsCopy.filters.statusFilters
 
 // Issue #688: read-only card for the Archived tab. Archived streams are
 // terminal (cancelled, or fully withdrawn past end_time) so none of the
@@ -60,20 +71,20 @@ function ArchivedStreamRow({ streamId, onRemoved }: { streamId: string; onRemove
 
   return (
     <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-card p-4">
-      <span className="font-mono text-sm text-muted-foreground">Stream #{streamId}</span>
+      <span className="font-mono text-sm text-muted-foreground">{streamsCopy.archivedTab.streamPrefix(streamId)}</span>
       {confirming ? (
         <div className="flex items-center gap-2">
-          <span className="text-xs text-muted-foreground">Remove permanently?</span>
+          <span className="text-xs text-muted-foreground">{streamsCopy.archivedTab.removePrompt}</span>
           <Button size="sm" variant="destructive" disabled={pending} onClick={handleRemove}>
-            {pending ? 'Removing…' : 'Confirm'}
+            {pending ? streamsCopy.archivedTab.removing : streamsCopy.archivedTab.confirmRemove}
           </Button>
           <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>
-            Cancel
+            {streamsCopy.archivedTab.cancelRemove}
           </Button>
         </div>
       ) : (
         <Button size="sm" variant="outline" onClick={() => setConfirming(true)}>
-          Remove from history
+          {streamsCopy.archivedTab.removeFromHistory}
         </Button>
       )}
     </div>
@@ -86,13 +97,13 @@ function ArchivedStreamsTab() {
   const ids = [...new Set([...sent, ...received].map((id) => id))]
 
   if (loading && ids.length === 0) {
-    return <p className="text-muted-foreground py-12 text-center text-sm">Loading archive…</p>
+    return <p className="text-muted-foreground py-12 text-center text-sm">{streamsCopy.archivedTab.loading}</p>
   }
 
   if (ids.length === 0) {
     return (
       <p className="text-muted-foreground py-12 text-center text-sm">
-        No archived streams yet. Streams appear here once cancelled or fully withdrawn.
+        {streamsCopy.archivedTab.empty}
       </p>
     )
   }
@@ -109,12 +120,17 @@ function ArchivedStreamsTab() {
 function StreamsPage() {
   const router = useRouter()
   const searchParams = useSearchParams()
+  const { all } = useStreams()
+  const { withdraw, cancel } = useContract()
+  const { address } = useWallet()
+  const now = useNow(5000)
+  const [bulkMode, setBulkMode] = useState(false)
   const { all, isRefreshingAfterHidden } = useStreams()
   const now = useNow(5000)
   const { address } = useWallet()
   const { withdraw, cancel } = useContract()
   const [selectMode, setSelectMode] = useState(false)
-  const { hiddenIds, blockedSenders } = useHiddenStreams()
+  const { hiddenIds, blockedSenders, hideStream } = useHiddenStreams()
   const [showHidden, setShowHidden] = useState(false)
   const { view, setView } = useStreamsViewPreference()
   // Issue #688: Active vs Archived tab.
@@ -123,6 +139,7 @@ function StreamsPage() {
   const search = searchParams.get('q') ?? ''
   const statusFilter = (searchParams.get('status') ?? 'all') as StreamStatus | 'all'
   const tokenFilter = searchParams.get('token') ?? 'all'
+  const sortBy = (searchParams.get('sort') ?? 'default') as SortOption
 
   const isConcealed = (s: (typeof all)[number]) =>
     hiddenIds.has(s.id) || blockedSenders.has(s.sender)
@@ -165,8 +182,203 @@ function StreamsPage() {
     return matchesStatus && matchesToken && matchesSearch
   })
 
+  if (sortBy !== 'default') {
+    filtered.sort((a, b) => {
+      switch (sortBy) {
+        case 'amount-desc':
+          return a.depositedAmount < b.depositedAmount ? 1 : a.depositedAmount > b.depositedAmount ? -1 : 0
+        case 'amount-asc':
+          return a.depositedAmount < b.depositedAmount ? -1 : a.depositedAmount > b.depositedAmount ? 1 : 0
+        case 'start-desc':
+          return a.startTime < b.startTime ? 1 : a.startTime > b.startTime ? -1 : 0
+        case 'start-asc':
+          return a.startTime < b.startTime ? -1 : a.startTime > b.startTime ? 1 : 0
+        case 'end-asc':
+          return a.endTime < b.endTime ? -1 : a.endTime > b.endTime ? 1 : 0
+        case 'end-desc':
+          return a.endTime < b.endTime ? 1 : a.endTime > b.endTime ? -1 : 0
+        default:
+          return 0
+      }
+    })
+  }
+
   const hasFilters = search || statusFilter !== 'all' || tokenFilter !== 'all'
 
+  // ── Bulk select ──────────────────────────────────────────────────────────
+  const { selected, selectedItems, allSelected, someSelected, toggle, toggleAll, clear } =
+    useBulkSelect(filtered)
+
+  const { status: bulkStatus, progress, results, succeeded, failed, runBulk } = useBulkActions()
+
+  // Streams the wallet can withdraw from (received + have balance)
+  const withdrawableSelected = selectedItems.filter(
+    (s) => s.recipient === address && getWithdrawableAmount(s, now) > 0n,
+  )
+
+  // Streams the wallet can cancel (sent + not already cancelled)
+  const cancellableSelected = selectedItems.filter(
+    (s) => s.sender === address && !s.cancelled && getStreamStatus(s, now) !== 'completed',
+  )
+
+  async function handleBulkWithdraw() {
+    if (withdrawableSelected.length === 0) return
+    await runBulk(
+      withdrawableSelected.map((s) => s.id),
+      async (id) => {
+        const stream = withdrawableSelected.find((s) => s.id === id)!
+        const amount = getWithdrawableAmount(stream, Math.floor(Date.now() / 1000))
+        await withdraw(id, amount)
+      },
+    )
+    toast.success(`Withdrew from ${withdrawableSelected.length} stream${withdrawableSelected.length !== 1 ? 's' : ''}`)
+    clear()
+  }
+
+  async function handleBulkCancel() {
+    if (cancellableSelected.length === 0) return
+    const confirmed = window.confirm(
+      `Cancel ${cancellableSelected.length} stream${cancellableSelected.length !== 1 ? 's' : ''}? This cannot be undone.`,
+    )
+    if (!confirmed) return
+    await runBulk(
+      cancellableSelected.map((s) => s.id),
+      async (id) => { await cancel(id) },
+    )
+    toast.success(`Cancelled ${cancellableSelected.length} stream${cancellableSelected.length !== 1 ? 's' : ''}`)
+    clear()
+  }
+
+  function exitBulkMode() {
+    setBulkMode(false)
+    clear()
+  }
+
+  const isBulkRunning = bulkStatus === 'running'
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">Streams</h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            All streams you've sent or received.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          {!bulkMode ? (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                className="gap-1.5"
+                onClick={() => setBulkMode(true)}
+                disabled={filtered.length === 0}
+              >
+                <CheckSquare className="size-4" />
+                <span className="hidden sm:inline">Select</span>
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="gap-1.5"
+                disabled={all.length === 0}
+                onClick={() => {
+                  const csv = streamsToCSV(all, now)
+                  downloadCSV(csv, `flowstar-streams-${new Date().toISOString().slice(0, 10)}.csv`)
+                }}
+              >
+                <Download className="size-4" />
+                <span className="hidden sm:inline">Download CSV</span>
+              </Button>
+            </>
+          ) : (
+            <Button variant="ghost" size="sm" onClick={exitBulkMode} disabled={isBulkRunning}>
+              Done
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* Bulk action toolbar */}
+      {bulkMode && (
+        <div className="flex flex-wrap items-center gap-3 rounded-xl border border-primary/30 bg-primary/5 px-4 py-3">
+          {/* Select all toggle */}
+          <button
+            type="button"
+            onClick={toggleAll}
+            className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:opacity-80 transition-opacity"
+            aria-label={allSelected ? 'Deselect all' : 'Select all'}
+          >
+            {allSelected ? (
+              <CheckSquare className="size-4" />
+            ) : someSelected ? (
+              <MinusSquare className="size-4" />
+            ) : (
+              <Square className="size-4" />
+            )}
+            {allSelected ? 'Deselect all' : 'Select all'}
+            {someSelected && (
+              <span className="ml-1 text-muted-foreground font-normal">
+                ({selected.size} of {filtered.length})
+              </span>
+            )}
+          </button>
+
+          <div className="ml-auto flex flex-wrap gap-2">
+            {withdrawableSelected.length > 0 && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="gap-1.5"
+                onClick={handleBulkWithdraw}
+                disabled={isBulkRunning}
+              >
+                <ArrowDownToLine className="size-4" />
+                Withdraw ({withdrawableSelected.length})
+              </Button>
+            )}
+            {cancellableSelected.length > 0 && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="gap-1.5 border-destructive/40 text-destructive hover:bg-destructive/10"
+                onClick={handleBulkCancel}
+                disabled={isBulkRunning}
+              >
+                <XCircle className="size-4" />
+                Cancel ({cancellableSelected.length})
+              </Button>
+            )}
+            {someSelected && withdrawableSelected.length === 0 && cancellableSelected.length === 0 && (
+              <span className="text-xs text-muted-foreground self-center">
+                No actions available for selected streams
+              </span>
+            )}
+          </div>
+
+          {/* Bulk progress feedback */}
+          {bulkStatus !== 'idle' && (
+            <div className="w-full mt-1 text-xs text-muted-foreground">
+              {bulkStatus === 'running'
+                ? `Processing ${progress.done} / ${progress.total}…`
+                : `Done — ${succeeded} succeeded, ${failed} failed`}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Filters */}
+      <div className="flex flex-col gap-3">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+          <div className="relative flex-1 sm:max-w-xs">
+            <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              placeholder="Search by address or token…"
+              value={search}
+              onChange={(e) => setParam('q', e.target.value)}
+              className="pl-9"
+            />
   const { selected, selectedItems, allSelected, toggle, toggleAll, clear } = useBulkSelect(filtered)
 
   const {
@@ -211,15 +423,20 @@ function StreamsPage() {
     })
   }
 
+  const handleBulkHide = () => {
+    selectedItems.forEach((s) => hideStream(s.id))
+    exitSelectMode()
+  }
+
   return (
     <RequireWallet>
       <div className="space-y-6">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-2xl font-bold tracking-tight">Streams</h1>
+            <h1 className="text-2xl font-bold tracking-tight">{streamsCopy.header.title}</h1>
             <p className="text-muted-foreground text-sm">
-              All streams you&#39;ve sent or received.
+              {streamsCopy.header.description}
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -228,10 +445,10 @@ function StreamsPage() {
               <span
                 className="text-muted-foreground flex items-center gap-1 text-xs"
                 aria-live="polite"
-                aria-label="Refreshing stream data"
+                aria-label={streamsCopy.header.refreshingAriaLabel}
               >
                 <RefreshCw className="h-3 w-3 animate-spin" aria-hidden />
-                Refreshing…
+                {streamsCopy.header.refreshing}
               </span>
             )}
             <Button
@@ -244,7 +461,7 @@ function StreamsPage() {
               }}
             >
               <Download className="mr-2 h-4 w-4" />
-              Download CSV
+              {streamsCopy.header.downloadCSV}
             </Button>
           </div>
         </div>
@@ -262,7 +479,7 @@ function StreamsPage() {
                 : 'border-transparent text-muted-foreground hover:text-foreground')
             }
           >
-            Active
+            {streamsCopy.tabs.active}
           </button>
           <button
             type="button"
@@ -276,22 +493,62 @@ function StreamsPage() {
             }
           >
             <Archive className="size-3.5" />
-            Archived
+            {streamsCopy.tabs.archived}
           </button>
         </div>
 
         {activeTab === 'archived' ? (
           <ArchivedStreamsTab />
         ) : (
+          <EmptyStreams />
+        )
+      ) : (
+        <div className="grid gap-3 sm:grid-cols-2">
+          {filtered.map((s) => {
+            if (bulkMode) {
+              const isSelected = selected.has(s.id)
+              return (
+                <div key={s.id} className="relative">
+                  {/* Overlay for selection */}
+                  <button
+                    type="button"
+                    onClick={() => toggle(s.id)}
+                    className={
+                      'absolute inset-0 z-10 rounded-2xl border-2 transition-colors ' +
+                      (isSelected
+                        ? 'border-primary bg-primary/5'
+                        : 'border-transparent hover:border-primary/40')
+                    }
+                    aria-label={`${isSelected ? 'Deselect' : 'Select'} stream ${s.id}`}
+                  >
+                    <span className="absolute right-3 top-3">
+                      {isSelected ? (
+                        <CheckSquare className="size-5 text-primary" />
+                      ) : (
+                        <Square className="size-5 text-muted-foreground/50" />
+                      )}
+                    </span>
+                  </button>
+                  <div className="pointer-events-none opacity-90">
+                    <StreamCard stream={s} />
+                  </div>
+                </div>
+              )
+            }
+            return <StreamCard key={s.id} stream={s} />
+          })}
+        </div>
+      )}
+    </div>
           <>
             <div className="flex items-center gap-2">
-              {/* List / Timeline view toggle */}
+              {/* List / Compact / Timeline view toggle */}
               <div className="flex items-center rounded-lg border border-border p-0.5">
                 <button
                   type="button"
                   onClick={() => setView('list')}
                   aria-pressed={view === 'list'}
-                  aria-label="List view"
+                  aria-label={streamsCopy.views.listAriaLabel}
                   className={
                     'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ' +
                     (view === 'list'
@@ -300,13 +557,28 @@ function StreamsPage() {
                   }
                 >
                   <LayoutList className="size-3.5" />
-                  <span className="hidden sm:inline">List</span>
+                  <span className="hidden sm:inline">{streamsCopy.views.list}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setView('compact')}
+                  aria-pressed={view === 'compact'}
+                  aria-label={streamsCopy.views.compactAriaLabel}
+                  className={
+                    'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ' +
+                    (view === 'compact'
+                      ? 'bg-secondary text-foreground'
+                      : 'text-muted-foreground hover:text-foreground')
+                  }
+                >
+                  <Rows3 className="size-3.5" />
+                  <span className="hidden sm:inline">{streamsCopy.views.compact}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setView('timeline')}
                   aria-pressed={view === 'timeline'}
-                  aria-label="Timeline view"
+                  aria-label={streamsCopy.views.timelineAriaLabel}
                   className={
                     'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ' +
                     (view === 'timeline'
@@ -315,7 +587,7 @@ function StreamsPage() {
                   }
                 >
                   <GanttChartSquare className="size-3.5" />
-                  <span className="hidden sm:inline">Timeline</span>
+                  <span className="hidden sm:inline">{streamsCopy.views.timeline}</span>
                 </button>
               </div>
               <Button
@@ -328,8 +600,8 @@ function StreamsPage() {
                 {showHidden ? <Eye className="size-4" /> : <EyeOff className="size-4" />}
                 <span className="hidden sm:inline">
                   {showHidden
-                    ? 'Showing hidden'
-                    : `Hidden${hiddenCount > 0 ? ` (${hiddenCount})` : ''}`}
+                    ? streamsCopy.hiddenToggle.showingHidden
+                    : streamsCopy.hiddenToggle.hiddenCount(hiddenCount)}
                 </span>
               </Button>
             </div>
@@ -345,7 +617,7 @@ function StreamsPage() {
                 data-testid="bulk-select-toggle"
               >
                 <ListChecks className="size-4" />
-                {selectMode ? 'Done selecting' : 'Select'}
+                {selectMode ? streamsCopy.bulkSelect.doneSelecting : streamsCopy.bulkSelect.select}
               </Button>
 
               {selectMode && (
@@ -357,7 +629,7 @@ function StreamsPage() {
                     className="size-4 accent-primary"
                     data-testid="bulk-select-all"
                   />
-                  Select all ({filtered.length})
+                  {streamsCopy.bulkSelect.selectAll(filtered.length)}
                 </label>
               )}
             </div>
@@ -366,7 +638,7 @@ function StreamsPage() {
             {selectMode && selected.size > 0 && (
               <div className="bg-muted flex flex-wrap items-center gap-2 rounded-lg p-3">
                 <span className="text-sm font-medium" data-testid="bulk-selected-count">
-                  {selected.size} selected
+                  {streamsCopy.bulkSelect.selectedCount(selected.size)}
                 </span>
                 <Button
                   size="sm"
@@ -376,7 +648,7 @@ function StreamsPage() {
                   data-testid="bulk-withdraw-button"
                 >
                   <ArrowDownToLine className="mr-2 h-4 w-4" />
-                  Withdraw ({eligibleWithdrawIds.length})
+                  {streamsCopy.bulkSelect.withdraw(eligibleWithdrawIds.length)}
                 </Button>
                 <Button
                   size="sm"
@@ -386,11 +658,21 @@ function StreamsPage() {
                   data-testid="bulk-cancel-button"
                 >
                   <Ban className="mr-2 h-4 w-4" />
-                  Cancel ({eligibleCancelIds.length})
+                  {streamsCopy.bulkSelect.cancel(eligibleCancelIds.length)}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={isBulkRunning || selected.size === 0}
+                  onClick={handleBulkHide}
+                  data-testid="bulk-hide-button"
+                >
+                  <EyeOff className="mr-2 h-4 w-4" />
+                  {streamsCopy.bulkSelect.hideSelected(selected.size)}
                 </Button>
                 <Button size="sm" variant="ghost" onClick={() => clear()}>
                   <X className="mr-2 h-4 w-4" />
-                  Clear
+                  {streamsCopy.bulkSelect.clear}
                 </Button>
               </div>
             )}
@@ -402,10 +684,10 @@ function StreamsPage() {
                 data-testid="bulk-results"
               >
                 <span>
-                  {succeeded} succeeded, {failed} failed
+                  {streamsCopy.bulkSelect.results(succeeded, failed)}
                 </span>
                 <Button size="sm" variant="ghost" onClick={reset}>
-                  Dismiss
+                  {streamsCopy.bulkSelect.dismiss}
                 </Button>
               </div>
             )}
@@ -415,7 +697,7 @@ function StreamsPage() {
               <div className="relative">
                 <Search className="text-muted-foreground absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2" />
                 <Input
-                  placeholder="Search by ID, address, or token…"
+                  placeholder={streamsCopy.filters.searchPlaceholder}
                   value={search}
                   onChange={(e) => setParam('q', e.target.value)}
                   className="pl-9"
@@ -425,7 +707,7 @@ function StreamsPage() {
 
               {/* Token filter */}
               <div className="flex flex-wrap gap-2">
-                {TOKEN_OPTIONS.map((t) => (
+                {streamsCopy.tokenOptions.map((t) => (
                   <button
                     key={t}
                     onClick={() => setParam('token', t)}
@@ -437,9 +719,26 @@ function StreamsPage() {
                         : 'border-border bg-card text-muted-foreground hover:text-foreground')
                     }
                   >
-                    {t === 'all' ? 'All tokens' : t}
+                    {t === 'all' ? streamsCopy.filters.allTokens : t}
                   </button>
                 ))}
+              </div>
+
+              {/* Sort */}
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-muted-foreground">{streamsCopy.filters.sortByLabel}</span>
+                <Select value={sortBy} onValueChange={(v) => setParam('sort', v)}>
+                  <SelectTrigger className="h-8 w-[200px] text-xs" data-testid="streams-sort-select">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {SORT_OPTIONS.map((opt) => (
+                      <SelectItem key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
               </div>
 
               {/* Status filter */}
@@ -466,9 +765,9 @@ function StreamsPage() {
             {filtered.length === 0 ? (
               hasFilters ? (
                 <div className="text-muted-foreground py-12 text-center">
-                  <p>No streams match your filters</p>
+                  <p>{streamsCopy.empty.noMatch}</p>
                   <Button size="sm" variant="ghost" onClick={clearFilters} className="mt-2">
-                    Clear filters
+                    {streamsCopy.empty.clearFilters}
                   </Button>
                 </div>
               ) : (
@@ -482,6 +781,7 @@ function StreamsPage() {
                 selectable={selectMode}
                 selectedIds={selected}
                 onToggleSelect={toggle}
+                compact={view === 'compact'}
               />
             )}
           </>
