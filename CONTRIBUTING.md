@@ -15,7 +15,7 @@ By participating in this project, you agree to follow the [Code of Conduct](./CO
 | ---------------- | ----------------- | ---------------------------------------------------------------- |
 | Node.js          | 18+               | [nodejs.org](https://nodejs.org)                                 |
 | npm              | bundled with Node | or pnpm / bun                                                    |
-| Rust             | stable            | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs       | sh` |
+| Rust             | 1.84.0 (pinned)   | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs       | sh` |
 | Soroban CLI      | latest            | `cargo install stellar-cli --locked`                             |
 | Freighter wallet | latest            | [freighter.app](https://www.freighter.app/) — set to **Testnet** |
 
@@ -151,8 +151,28 @@ npm test               # run once
 npm run test:watch     # watch mode
 ```
 
-Tests live in `lib/__tests__/`. The suite covers unlock math, formatters, and
-utility functions.
+All unit tests must live under `__tests__/` at the repo root and follow the
+naming convention `**/*.{test,spec}.{ts,tsx}`. Vitest only collects files from
+that directory — files placed alongside source code (e.g. under `components/`
+or `lib/`) are silently ignored and will never run.
+
+The runner is [Vitest](https://vitest.dev/). Use `vi` for mocking, **not**
+`jest`:
+
+```ts
+import { describe, it, expect, vi } from "vitest";
+
+const spy = vi.fn();       // ✅
+const spy = jest.fn();     // ❌ jest is not installed
+```
+
+To run a single test file:
+
+```bash
+npx vitest run __tests__/lib/unlock-math.test.ts
+```
+
+The suite covers unlock math, formatters, and utility functions.
 
 ### E2E tests (Playwright)
 
@@ -162,6 +182,22 @@ npm run test:e2e       # headless
 
 E2E tests require a running dev server (`npm run dev` in a separate terminal)
 or will start it automatically depending on the config.
+
+#### Visual snapshot baselines
+
+Playwright compares screenshots against committed PNG baselines stored in
+`e2e/__screenshots__/`. Baselines must be generated on Linux (via CI) — PNGs
+produced on Windows or macOS use different font rendering and will cause
+false-positive failures for everyone else. **Do not commit locally generated
+snapshots.**
+
+To regenerate baselines after an intentional UI change, trigger the
+**Update Playwright Snapshots** GitHub Actions workflow on your branch
+(Actions → Update Playwright Snapshots → Run workflow). It commits the correct
+Linux-rendered PNGs back to your branch automatically.
+
+See [docs/TESTING.md](./docs/TESTING.md) for the full workflow, when to
+regenerate, and how CI handles missing baselines.
 
 ### Contract tests (Rust)
 
@@ -175,9 +211,90 @@ overdraw protection, integer math, and self-streams.
 
 ---
 
+## Storybook
+
+FlowStar uses [Storybook](https://storybook.js.org/) to develop and document UI
+components in isolation. Stories live alongside their components as
+`*.stories.tsx` files under `components/`.
+
+### Running Storybook
+
+```bash
+npm run storybook
+```
+
+Opens the Storybook UI at [http://localhost:6006](http://localhost:6006). The
+dev server hot-reloads on file changes — no restart needed.
+
+### Building a static version
+
+```bash
+npm run storybook:build
+```
+
+Output goes to `storybook-static/`. Useful for CI artifact uploads or
+previewing the docs site locally.
+
+### Writing stories
+
+Stories use the [Component Story Format (CSF3)](https://storybook.js.org/docs/api/csf)
+with TypeScript. Follow the existing pattern in `components/ui/badge.stories.tsx`
+and `components/ui/button.stories.tsx`:
+
+```tsx
+import type { Meta, StoryObj } from "@storybook/react";
+import { MyComponent } from "./my-component";
+
+const meta = {
+  title: "UI/MyComponent",      // determines the sidebar path in Storybook
+  component: MyComponent,
+  parameters: { layout: "centered" },
+  tags: ["autodocs"],           // enables the auto-generated Docs page
+} satisfies Meta<typeof MyComponent>;
+
+export default meta;
+type Story = StoryObj<typeof meta>;
+
+export const Default: Story = {
+  args: { /* props */ },
+};
+```
+
+A few conventions to follow:
+
+- **File location**: place the story file next to the component it documents,
+  e.g. `components/ui/my-component.stories.tsx`.
+- **`title` path**: mirror the folder structure — `UI/`, `Streams/`, `Layout/`,
+  `Landing/` match the subdirectories under `components/`.
+- **`autodocs` tag**: include `tags: ["autodocs"]` on every new story so the
+  Docs tab is generated automatically.
+- **`argTypes`**: define `argTypes` for any prop that benefits from a Storybook
+  control (select, boolean, range, etc.) so reviewers can interact with
+  variants without editing code.
+- **Named exports**: each meaningful variant gets its own named export (e.g.
+  `Default`, `Disabled`, `AllVariants`). Avoid a single catch-all story.
+
+### Configuration
+
+| File | Purpose |
+|---|---|
+| `.storybook/main.ts` | Story glob (`components/**/*.stories.ts?(x)`), addons, Next.js framework |
+| `.storybook/preview.ts` | Global parameters, `controls` matchers, and `globals.css` import |
+
+The framework is `@storybook/nextjs`, so Next.js features (Image, Link, App
+Router) work inside stories without extra mocking.
+
+---
+
 ## Contract development
 
 All contract source lives in `contracts/streaming/src/`.
+
+The Rust toolchain is pinned in `contracts/rust-toolchain.toml` (1.84.0 with
+`clippy`, `rustfmt` and the `wasm32v1-none` target). `rustup` picks it up
+automatically when you run `cargo` from `contracts/` or
+`contracts/streaming/`; CI uses the same version. Update that file and the
+workflows together when upgrading.
 
 ### Build
 
@@ -217,6 +334,99 @@ stellar contract deploy \
 
 Copy the returned contract ID into your `.env.local` as
 `NEXT_PUBLIC_STREAM_CONTRACT_ID_TESTNET`.
+
+---
+
+## Full-stack local setup
+
+This section explains how to build and deploy a local or testnet contract and wire the frontend to it. Follow these steps when you want to test contract changes end-to-end rather than using mock mode.
+
+### Prerequisites
+
+You need everything from the [Prerequisites](#prerequisites) table plus a Freighter wallet set to **Testnet**.
+
+### 1. Create and fund a deployer identity
+
+```bash
+./scripts/fund-testnet.sh deployer
+```
+
+`fund-testnet.sh` creates the `deployer` key if it does not exist and calls Friendbot to give it testnet XLM. You can pass a different identity name as the first argument.
+
+```bash
+./scripts/fund-testnet.sh my-deployer   # custom identity name
+```
+
+You only need to do this once per identity.
+
+### 2. Build the contract
+
+```bash
+cd contracts/streaming
+stellar contract build
+cd ../..
+```
+
+The compiled WASM is written to `contracts/target/wasm32v1-none/release/flowstar_streaming.wasm`.
+
+### 3. Deploy the contract
+
+```bash
+./scripts/deploy.sh --network testnet --source deployer --update-env
+```
+
+`--update-env` writes the new contract ID to `.env.local` automatically:
+
+```
+NEXT_PUBLIC_STREAM_CONTRACT_ID_TESTNET=C...
+```
+
+If you prefer to set the variable yourself, omit `--update-env` and copy the contract ID printed at the end of the deploy output.
+
+You can also target mainnet:
+
+```bash
+./scripts/deploy.sh --network mainnet --source prod-deployer --update-env
+```
+
+### 4. Start the frontend
+
+```bash
+npm run dev
+```
+
+Open [http://localhost:3000](http://localhost:3000). The app reads `NEXT_PUBLIC_STREAM_CONTRACT_ID_TESTNET` (or `_MAINNET`, depending on `NEXT_PUBLIC_STELLAR_NETWORK`) and connects to the contract you just deployed. The mock mode banner will not appear when the env var is set.
+
+### 5. Verify the connection
+
+Connect your Freighter wallet (set to Testnet) and create a test stream. If the transaction succeeds and the stream appears on the dashboard, the full stack is working.
+
+### Pointing the frontend at an existing contract
+
+If you want to use the already-deployed testnet contract (without deploying your own), skip steps 1–3 and set the env var manually:
+
+```bash
+# .env.local
+NEXT_PUBLIC_STREAM_CONTRACT_ID_TESTNET=CBNDCZTRFNTDAPQLPK2ESOKO4XFMSC4PX37QE75BBYFOYIEWIPMHAKFV
+```
+
+Restart the dev server after any `.env.local` change.
+
+### Switching between networks
+
+| Network | Env var to set | Freighter setting |
+|---|---|---|
+| Testnet | `NEXT_PUBLIC_STREAM_CONTRACT_ID_TESTNET` | Testnet |
+| Mainnet | `NEXT_PUBLIC_STREAM_CONTRACT_ID_MAINNET` | Mainnet |
+
+Set `NEXT_PUBLIC_STELLAR_NETWORK=mainnet` to make the app read the mainnet variable.
+
+### Troubleshooting
+
+- **"contract is paused"** — the deployed contract was paused. Call `unpause` with the admin identity.
+- **"account not found"** — the deployer key is not funded. Run `./scripts/fund-testnet.sh deployer` again.
+- **Mock mode banner still showing** — the env var is missing or the dev server was not restarted after editing `.env.local`.
+- **Build fails** — ensure `stellar-cli` is up to date: `cargo install stellar-cli --locked --force`.
 
 ---
 

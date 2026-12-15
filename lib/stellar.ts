@@ -1,4 +1,5 @@
 import { rpc, StrKey } from '@stellar/stellar-sdk'
+import { captureError } from '@/lib/sentry'
 
 /**
  * The two networks FlowStar supports.
@@ -34,6 +35,41 @@ export interface NetworkConfig {
  */
 export function isValidStellarAddress(address: string): boolean {
   return StrKey.isValidEd25519PublicKey(address.trim())
+}
+
+/**
+ * Matches the shape of a Stellar Ed25519 public key (`G` + 55 base32
+ * characters) without verifying the embedded CRC-16 checksum. Used by
+ * {@link validateStellarAddress} to tell a near-miss (right shape, wrong
+ * checksum — e.g. a single mistyped character) apart from a value that
+ * isn't even trying to be a G-address.
+ */
+const ED25519_SHAPE_RE = /^G[A-Z2-7]{55}$/
+
+/**
+ * Result of {@link validateStellarAddress}.
+ *
+ * - `reason: 'checksum'` — the value has the correct length, prefix, and
+ *   base32 alphabet of a Stellar Ed25519 address, but the CRC-16 checksum
+ *   encoded in its last two bytes doesn't match (a classic single-typo
+ *   near-miss).
+ * - `reason: 'format'` — the value doesn't even match the basic shape of a
+ *   Stellar G-address (wrong prefix, wrong length, or invalid characters).
+ */
+export type StellarAddressValidation =
+  { valid: true } | { valid: false; reason: 'checksum' | 'format' }
+
+/**
+ * Validates `address` as a Stellar Ed25519 public key and, when invalid,
+ * distinguishes a bad checksum (right shape, mistyped character) from a
+ * value that is the wrong shape entirely. This lets callers show a more
+ * actionable error than a single generic "invalid address" message.
+ */
+export function validateStellarAddress(address: string): StellarAddressValidation {
+  const trimmed = address.trim()
+  if (StrKey.isValidEd25519PublicKey(trimmed)) return { valid: true }
+  if (ED25519_SHAPE_RE.test(trimmed)) return { valid: false, reason: 'checksum' }
+  return { valid: false, reason: 'format' }
 }
 
 /**
@@ -139,7 +175,6 @@ export const KNOWN_TOKENS = [...NETWORKS.testnet.knownTokens, ...NETWORKS.mainne
 export const NETWORK: NetworkName =
   (process.env.NEXT_PUBLIC_STELLAR_NETWORK as NetworkName | undefined) ?? 'testnet'
 
-const CUSTOM_TOKENS_KEY = 'flowstar:custom-tokens'
 const FAVORITE_TOKENS_KEY = 'flowstar:favorite-tokens'
 
 // ─── Verified Token List ──────────────────────────────────────────────────────
@@ -154,7 +189,7 @@ interface VerifiedTokenEntry {
 
 let verifiedTokensCache: VerifiedTokenEntry[] | null = null
 
-async function loadVerifiedTokens(): Promise<VerifiedTokenEntry[]> {
+export async function loadVerifiedTokens(): Promise<VerifiedTokenEntry[]> {
   if (verifiedTokensCache) return verifiedTokensCache
 
   try {
@@ -164,7 +199,7 @@ async function loadVerifiedTokens(): Promise<VerifiedTokenEntry[]> {
     verifiedTokensCache = data.tokens
     return data.tokens
   } catch (error) {
-    console.warn('Failed to load verified tokens list:', error)
+    void captureError(error, { operation: 'loadVerifiedTokens' })
     return []
   }
 }
@@ -175,7 +210,10 @@ async function loadVerifiedTokens(): Promise<VerifiedTokenEntry[]> {
  * tokens — use {@link getAllTokens} for a network-aware full list.
  */
 export function isVerifiedToken(address: string): boolean {
-  return KNOWN_TOKENS.some((t) => t.address === address)
+  return (
+    KNOWN_TOKENS.some((t) => t.address === address) ||
+    (verifiedTokensCache ?? []).some((t) => t.address === address)
+  )
 }
 
 // ─── Custom Tokens ────────────────────────────────────────────────────────────
@@ -280,7 +318,16 @@ export function getAllTokens(
   network: NetworkName,
 ): { address: string; symbol: string; decimals: number }[] {
   const config = getNetworkConfig(network)
-  return [...config.knownTokens, ...getCustomTokens(network)]
+  const seen = new Set<string>()
+  return [
+    ...config.knownTokens,
+    ...(verifiedTokensCache ?? []),
+    ...getCustomTokens(network),
+  ].filter((token) => {
+    if (seen.has(token.address)) return false
+    seen.add(token.address)
+    return true
+  })
 }
 
 /**
@@ -357,7 +404,7 @@ export async function checkAccountInfo(
       transactionCount: Object.keys(data.data ?? {}).length,
     }
   } catch (error) {
-    console.error('Error checking account info:', error)
+    void captureError(error, { operation: 'checkAccountInfo' })
     return { exists: false, funded: false, transactionCount: 0, error: 'Network error' }
   }
 }
@@ -392,7 +439,7 @@ export async function getXlmBalance(address: string, network: NetworkName): Prom
     const xlmAmount = parseFloat(nativeBalance.balance)
     return BigInt(Math.floor(xlmAmount * 1e7))
   } catch (error) {
-    console.error('Error fetching XLM balance:', error)
+    void captureError(error, { operation: 'getXlmBalance' })
     return null
   }
 }
